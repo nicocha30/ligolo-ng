@@ -78,6 +78,10 @@ func main() {
 		return
 	}
 
+	// Prefer the post-quantum hybrid key exchange (X25519MLKEM768) for both
+	// the connect (client) and bind (server) modes.
+	tlsutils.EnablePostQuantum(&tlsConfig)
+
 	logrus.SetReportCaller(*verbose)
 
 	if *verbose {
