@@ -43,6 +43,7 @@ import (
 	"github.com/nicocha30/ligolo-ng/pkg/controller"
 	"github.com/nicocha30/ligolo-ng/pkg/proxy"
 	"github.com/nicocha30/ligolo-ng/pkg/proxy/netstack"
+	"github.com/nicocha30/ligolo-ng/pkg/tlsutils"
 	"github.com/sirupsen/logrus"
 )
 
@@ -488,6 +489,8 @@ func Run() {
 		Run: func(c *grumble.Context) error {
 			tlsConfig := &tls.Config{}
 			tlsConfig.InsecureSkipVerify = true
+			// Prefer the post-quantum hybrid key exchange (X25519MLKEM768).
+			tlsutils.EnablePostQuantum(tlsConfig)
 			acceptFingerprint := c.Flags.String("accept-fingerprint")
 			remoteConn, err := tls.Dial("tcp", c.Flags.String("ip"), tlsConfig)
 			if err != nil {

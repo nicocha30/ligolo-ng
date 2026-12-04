@@ -40,6 +40,8 @@ var acmeHandlerStarted bool
 
 func CertManager(c *CertManagerConfig) (*tls.Config, error) {
 	tlsConfig := &tls.Config{}
+	// Prefer the post-quantum hybrid key exchange (X25519MLKEM768).
+	EnablePostQuantum(tlsConfig)
 	if c.EnableAutocert {
 		// Enable letsencrypt
 		certManager := autocert.Manager{

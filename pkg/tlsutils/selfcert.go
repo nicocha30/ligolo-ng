@@ -86,7 +86,9 @@ func (c *SelfCert) GetCertificate(servername string) (*tls.Certificate, error) {
 			logrus.Errorf("Certificate cache error: %v, returning a new certificate\n", err)
 		}
 	}
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// Use a 384-bit curve (secp384r1) at minimum for the self-signed
+	// certificate key. P-256 is avoided in favour of a larger curve.
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
