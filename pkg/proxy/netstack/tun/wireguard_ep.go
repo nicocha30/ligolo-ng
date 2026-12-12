@@ -9,18 +9,25 @@ import (
 	"github.com/nicocha30/gvisor-ligolo/pkg/tcpip/header"
 	"github.com/nicocha30/gvisor-ligolo/pkg/tcpip/stack"
 	wgtun "golang.zx2c4.com/wireguard/tun"
+	"sync"
 )
 
 type RWEndpoint struct {
 	wgdev      wgtun.Device
 	dispatcher stack.NetworkDispatcher
 	mtu        uint32
+	mu         sync.RWMutex
+	started    bool
+	done       chan struct{}
+	errors     chan error
 }
 
 func NewRWEndpoint(dev wgtun.Device, mtu uint32) *RWEndpoint {
 	return &RWEndpoint{
-		wgdev: dev,
-		mtu:   mtu,
+		wgdev:  dev,
+		mtu:    mtu,
+		done:   make(chan struct{}),
+		errors: make(chan error, 1),
 	}
 }
 
@@ -46,23 +53,36 @@ func (m *RWEndpoint) LinkAddress() tcpip.LinkAddress {
 
 // Attach implements stack.LinkEndpoint.
 func (m *RWEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.dispatcher = dispatcher
-	go m.dispatchLoop()
+	if dispatcher != nil && !m.started {
+		m.started = true
+		go m.dispatchLoop()
+	}
 }
 
+// Errors reports the terminal read error. The owner must close the device
+// before Wait, since a blocked device Read cannot be canceled by detaching.
+func (m *RWEndpoint) Errors() <-chan error { return m.errors }
+
 func (m *RWEndpoint) dispatchLoop() {
+	defer close(m.done)
 	for {
 		packet := make([]byte, m.mtu)
 		// Complying with macOS bullshit - I bought a Mac Mini to solve this nonsense. @phocean you lied, it sucks
 		n, err := m.wgdev.Read(packet, offset)
 		if err != nil {
+			m.errors <- err
 			break
 		}
 		if n > int(m.mtu) {
 			// Not sure why it happens, discard packet - https://github.com/nicocha30/ligolo-ng/issues/54
 			continue
 		}
-		if !m.IsAttached() {
+		m.mu.RLock()
+		if m.dispatcher == nil {
+			m.mu.RUnlock()
 			continue
 		}
 
@@ -76,11 +96,14 @@ func (m *RWEndpoint) dispatchLoop() {
 		case header.IPv6Version:
 			m.dispatcher.DeliverNetworkPacket(header.IPv6ProtocolNumber, pkb)
 		}
+		m.mu.RUnlock()
 	}
 }
 
 // IsAttached implements stack.LinkEndpoint.
 func (m *RWEndpoint) IsAttached() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.dispatcher != nil
 }
 
@@ -112,7 +135,14 @@ func (m *RWEndpoint) WritePacket(pkt stack.PacketBufferPtr) tcpip.Error {
 }
 
 // Wait implements stack.LinkEndpoint.Wait.
-func (m *RWEndpoint) Wait() {}
+func (m *RWEndpoint) Wait() {
+	m.mu.RLock()
+	started := m.started
+	m.mu.RUnlock()
+	if started {
+		<-m.done
+	}
+}
 
 // ARPHardwareType implements stack.LinkEndpoint.ARPHardwareType.
 func (*RWEndpoint) ARPHardwareType() header.ARPHardwareType {
