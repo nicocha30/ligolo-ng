@@ -215,6 +215,7 @@ func StartFramedPacketRelay(
 	err := <-stop
 	_ = packetConn.Close()
 	_ = tunnel.Close()
+	<-stop // Join the other direction before releasing relay ownership.
 	return err
 }
 

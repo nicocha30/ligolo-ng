@@ -211,7 +211,7 @@ func main() {
 					// Check agent status
 					for {
 						select {
-						case <-agent.Session.CloseChan(): // Agent closed
+						case <-yamuxConn.CloseChan(): // This connection closed, not a later replacement.
 							logrus.WithFields(logrus.Fields{"remote": remoteConn.RemoteAddr(), "name": agent.Name, "id": agent.SessionID}).Warnf("Agent dropped.")
 							return
 						}

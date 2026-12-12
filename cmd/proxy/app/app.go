@@ -18,7 +18,6 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -26,10 +25,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nicocha30/ligolo-ng/cmd/proxy/config"
@@ -54,6 +53,7 @@ var maxInflight = 4096
 
 // CurrentAgentID points to the selected agent in the UI (when running session)
 var CurrentAgentID int
+var selectedAgent atomic.Pointer[controller.LigoloAgent]
 
 // Store AgentIDs
 var AgentCounter int
@@ -90,16 +90,16 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 		if agent.SessionID == registeredAgents.SessionID {
 			// Check if existing session is truly alive and functional
 			sessionFunctional := false
-			if registeredAgents.Session != nil {
+			if registeredAgents.GetSession() != nil {
 				select {
-				case <-registeredAgents.Session.CloseChan():
+				case <-registeredAgents.GetSession().CloseChan():
 					// Session is closed
 					logrus.Debugf("Existing session for %s is closed", agent.SessionID)
 				default:
 					// Session channel is not closed, verify it's actually working
 					if registeredAgents.Alive() {
 						// Try to open a test stream to verify functionality
-						testStream, err := registeredAgents.Session.Open()
+						testStream, err := registeredAgents.GetSession().Open()
 						if err != nil {
 							logrus.Debugf("Session appears alive but cannot open stream: %v", err)
 						} else {
@@ -112,10 +112,10 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 
 			if sessionFunctional {
 				// Session is truly alive and working, reject duplicate
-				logrus.Infof("Agent %s already connected, rejecting duplicate from %s", agent.SessionID, agent.Session.RemoteAddr())
+				logrus.Infof("Agent %s already connected, rejecting duplicate from %s", agent.SessionID, agent.GetSession().RemoteAddr())
 				// Close the duplicate connection gracefully
-				if agent.Session != nil {
-					agent.Session.Close()
+				if agent.GetSession() != nil {
+					agent.GetSession().Close()
 				}
 				return fmt.Errorf("agent %s already connected", agent.SessionID)
 			}
@@ -124,34 +124,11 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 			logrus.Infof("Recovering agent: %s (ID: %d)", registeredAgents.Name, agentID)
 			recovered = true
 
-			// Close old session if it exists
-			if registeredAgents.Session != nil {
-				registeredAgents.Session.Close()
-			}
-
-			// Update to new session
-			registeredAgents.Session = agent.Session
-
-			// FIXED: Check if tunnel was running and clean up properly
-			savedInterface := registeredAgents.Interface
-			tunnelWasRunning := registeredAgents.Running
-
-			// ALWAYS restore tunnel if an interface was previously configured
-			if savedInterface != "" {
-				logrus.Infof("Restoring tunnel for agent %s on interface %s", registeredAgents.Name, savedInterface)
-
-				// Stop the old tunnel if somehow still running
-				if tunnelWasRunning {
-					select {
-					case registeredAgents.CloseChan <- true:
-					default:
-					}
-					// Wait for cleanup
-					time.Sleep(500 * time.Millisecond)
+			if err := replaceTunnelSession(registeredAgents, agent.GetSession(), func(savedInterface string) error {
+				if savedInterface == "" {
+					return nil
 				}
-
-				// Reset running flag
-				registeredAgents.Running = false
+				logrus.Infof("Restoring tunnel for agent %s on interface %s", registeredAgents.Name, savedInterface)
 
 				// CRITICAL: Clean up any stale interface state
 				if netinfo.InterfaceExist(savedInterface) {
@@ -184,16 +161,12 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 
 				// Recreate interface with fresh fd
 				logrus.Infof("Recreating interface %s...", savedInterface)
-				if err := netinfo.CreateTUN(savedInterface); err != nil {
-					logrus.Errorf("Could not recreate interface: %v", err)
-					return fmt.Errorf("failed to recreate interface: %v", err)
-				}
-
-				// Start fresh tunnel on the SAME interface
-				if err := StartTunnel(registeredAgents, savedInterface); err != nil {
-					logrus.Errorf("Failed to restore tunnel: %v", err)
-					return fmt.Errorf("failed to restore tunnel: %v", err)
-				}
+				return restoreTunnel(savedInterface, netinfo.CanCreateTUNs(), netinfo.CreateTUN, func(name string) error {
+					return startTunnelLocked(registeredAgents, name, hostTunnelStartDeps())
+				})
+			}); err != nil {
+				logrus.Errorf("Failed to restore tunnel: %v", err)
+				return fmt.Errorf("failed to restore tunnel: %v", err)
 			}
 
 			// FIXED: Properly restore listeners by recreating them
@@ -273,30 +246,58 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 }
 
 func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
-	configState, err := config.GetInterfaceConfigState()
+	return startTunnel(agent, tunName, hostTunnelStartDeps())
+}
+
+func startTunnel(agent *controller.LigoloAgent, tunName string, deps tunnelStartDeps) error {
+	return agent.WithTunnelTransition(func() error {
+		return startTunnelLocked(agent, tunName, deps)
+	})
+}
+
+// Called with the per-agent transition lock held. A stopping generation keeps
+// ownership until its worker, watchdog, and cleanup callbacks have all returned.
+func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunnelStartDeps) error {
+	if previous := agent.CurrentTunnel(); previous != nil {
+		if !previous.Stopping() {
+			return ErrAlreadyRunning
+		}
+		<-previous.Done()
+	}
+	generation := agent.ReserveTunnel()
+	if generation == nil {
+		return ErrAlreadyRunning
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			agent.CompleteTunnel(generation)
+		}
+	}()
+	configState, err := deps.configState()
 	if err != nil {
 		return err
 	}
 
-	interfaceExists := netinfo.InterfaceExist(tunName)
+	interfaceExists := deps.interfaceExists(tunName)
 
 	// Create interface if needed
 	if _, ok := configState[tunName]; ok {
-		if runtime.GOOS == "linux" && !interfaceExists {
+		if deps.goos == "linux" && !interfaceExists {
 			logrus.Debugf("Creating tun interface %s", tunName)
-			if err := netinfo.CreateTUN(tunName); err != nil {
+			if err := deps.create(tunName); err != nil {
 				return fmt.Errorf("failed to create TUN interface: %w", err)
 			}
 		}
-	} else if !interfaceExists {
+	} else if !interfaceExists && deps.canCreate {
 		logrus.Debugf("Creating tun interface %s (no prior config)", tunName)
-		if err := netinfo.CreateTUN(tunName); err != nil {
+		if err := deps.create(tunName); err != nil {
 			return fmt.Errorf("failed to create TUN interface: %w", err)
 		}
 	}
 
 	logrus.Infof("Starting tunnel to %s (%s)", agent.Name, agent.SessionID)
-	ligoloStack, err := proxy.NewLigoloTunnel(netstack.StackSettings{
+	ligoloStack, err := deps.newTunnel(netstack.StackSettings{
 		TunName:     tunName,
 		MaxInflight: maxInflight,
 	})
@@ -323,86 +324,114 @@ func StartTunnel(agent *controller.LigoloAgent, tunName string) error {
 		}
 	}
 
-	ifName, err := ligoloStack.GetStack().Interface().Name()
+	ifName, err := ligoloStack.Name()
 	if err != nil {
 		logrus.Warn("unable to get interface name, err:", err)
 		ifName = tunName
 	}
-	agent.Interface = ifName
-	agent.Running = true
+	agent.ActivateTunnel(generation, ifName)
+	workerDone, watchdogDone := make(chan struct{}), make(chan struct{})
+	launched = true
 
-	ctx, cancelTunnel := context.WithCancel(context.Background())
+	go func() {
+		defer close(workerDone)
+		defer generation.Cancel()
+		if err := ligoloStack.HandleSession(generation.Session, generation.Context); err != nil {
+			logrus.Errorf("Tunnel stopped after TUN read failure: %v", err)
+		}
+	}()
 
-	go ligoloStack.HandleSession(agent.Session, ctx)
+	go func() {
+		<-workerDone
+		<-watchdogDone
+		agent.CompleteTunnel(generation)
+	}()
 
 	// Watchdog
 	go func() {
-		for {
-			select {
-			case <-agent.CloseChan:
-				logrus.Infof("Closing tunnel to %s (%s)...", agent.Name, agent.SessionID)
-				cancelTunnel()
-				agent.Running = false
-
-				// Clean up routes on user stop
-				if netinfo.InterfaceExist(agent.Interface) {
-					tun, err := netinfo.GetTunByName(agent.Interface)
-					if err == nil {
-						configState, err := config.GetInterfaceConfigState()
-						if err == nil {
-							if ifaceConfig, ok := configState[agent.Interface]; ok {
-								for _, ifcfg := range ifaceConfig.Routes {
-									logrus.Debugf("Removing route %s", ifcfg.Destination)
-									tun.DelRoute(ifcfg.Destination)
-								}
-							}
-						}
-					}
+		defer close(watchdogDone)
+		deps.watchdog(func() {
+			// Both channel and interface belong to this generation, never to a
+			// later value of agent.GetSession() or agent.TunnelInterface().
+			var sessionClosed <-chan struct{}
+			if generation.Session != nil {
+				sessionClosed = generation.Session.CloseChan()
+			}
+			for {
+				stop := false
+				select {
+				case <-generation.Context.Done():
+					agent.MarkTunnelStopping(generation)
+					return
+				case <-generation.StopRequested():
+					stop = true
+				case <-generation.StopRequests:
+					stop = true
+				case <-sessionClosed:
 				}
-				return
+				if stop {
+					logrus.Infof("Closing tunnel to %s (%s)...", agent.Name, agent.SessionID)
+					generation.Cancel()
+					agent.MarkTunnelStopping(generation)
 
-			case <-agent.Session.CloseChan():
-				logrus.Warnf("Lost tunnel connection with agent %s (%s)!", agent.Name, agent.SessionID)
-
-				// FIXED: Properly clean up the old tunnel when agent drops
-				agent.Running = false
-				cancelTunnel()
-
-				// CRITICAL FIX: Remove routes from the stale interface
-				// These routes point to the old (now closed) TUN fd
-				if netinfo.InterfaceExist(agent.Interface) {
-					logrus.Infof("Cleaning up stale routes on %s after connection loss", agent.Interface)
-					tun, err := netinfo.GetTunByName(agent.Interface)
-					if err == nil {
-						configState, err := config.GetInterfaceConfigState()
+					// Clean up routes on user stop
+					if deps.interfaceExists(ifName) {
+						tun, err := netinfo.GetTunByName(ifName)
 						if err == nil {
-							if ifaceConfig, ok := configState[agent.Interface]; ok {
-								for _, ifcfg := range ifaceConfig.Routes {
-									logrus.Debugf("Removing stale route %s", ifcfg.Destination)
-									if err := tun.DelRoute(ifcfg.Destination); err != nil {
-										logrus.Debugf("Route removal: %v", err)
+							configState, err := config.GetInterfaceConfigState()
+							if err == nil {
+								if ifaceConfig, ok := configState[ifName]; ok {
+									for _, ifcfg := range ifaceConfig.Routes {
+										logrus.Debugf("Removing route %s", ifcfg.Destination)
+										tun.DelRoute(ifcfg.Destination)
 									}
 								}
 							}
 						}
 					}
-					// Destroy the interface to release the stale fd
-					logrus.Debugf("Destroying stale interface %s", agent.Interface)
-					if err := tun.Destroy(); err != nil {
-						logrus.Warnf("Could not destroy interface: %v", err)
-					}
-				}
+					return
 
-				if currentAgent, ok := AgentList[CurrentAgentID]; ok {
-					if currentAgent.SessionID == agent.SessionID {
+				} else {
+					logrus.Warnf("Lost tunnel connection with agent %s (%s)!", agent.Name, agent.SessionID)
+
+					// FIXED: Properly clean up the old tunnel when agent drops
+					agent.MarkTunnelStopping(generation)
+					generation.Cancel()
+
+					// CRITICAL FIX: Remove routes from the stale interface
+					// These routes point to the old (now closed) TUN fd
+					if deps.interfaceExists(ifName) {
+						logrus.Infof("Cleaning up stale routes on %s after connection loss", ifName)
+						tun, err := netinfo.GetTunByName(ifName)
+						if err == nil {
+							configState, err := config.GetInterfaceConfigState()
+							if err == nil {
+								if ifaceConfig, ok := configState[ifName]; ok {
+									for _, ifcfg := range ifaceConfig.Routes {
+										logrus.Debugf("Removing stale route %s", ifcfg.Destination)
+										if err := tun.DelRoute(ifcfg.Destination); err != nil {
+											logrus.Debugf("Route removal: %v", err)
+										}
+									}
+								}
+							}
+						}
+						// Destroy the interface to release the stale fd
+						logrus.Debugf("Destroying stale interface %s", ifName)
+						if err := tun.Destroy(); err != nil {
+							logrus.Warnf("Could not destroy interface: %v", err)
+						}
+					}
+
+					if selectedAgent.Load() == agent {
 						App.SetDefaultPrompt()
 					}
-				}
 
-				logrus.Infof("Tunnel cleaned up, waiting for agent %s to reconnect...", agent.Name)
-				return
+					logrus.Infof("Tunnel cleaned up, waiting for agent %s to reconnect...", agent.Name)
+					return
+				}
 			}
-		}
+		})
 	}()
 
 	return nil
@@ -455,6 +484,7 @@ func Run() {
 			}
 
 			CurrentAgentID = sessionID
+			selectedAgent.Store(AgentList[CurrentAgentID])
 			c.App.SetPrompt(fmt.Sprintf("[Agent : %s] » ", AgentList[CurrentAgentID].Name))
 			return nil
 		},
@@ -555,17 +585,17 @@ func Run() {
 			}
 			CurrentAgent := AgentList[CurrentAgentID]
 
-			if CurrentAgent.Session == nil {
+			if CurrentAgent.GetSession() == nil {
 				return ErrInvalidAgent
 			}
 
-			if CurrentAgent.Running {
+			if CurrentAgent.TunnelRunning() {
 				return ErrAlreadyRunning
 			}
 
 			for _, agent := range AgentList {
-				if agent.Running {
-					if agent.Interface == c.Flags.String("tun") && agent.Alive() {
+				if agent.TunnelRunning() {
+					if agent.TunnelInterface() == c.Flags.String("tun") && agent.Alive() {
 						return errors.New("a tunnel is already using this interface name. Please use a different name using the --tun option")
 					}
 				}
@@ -598,7 +628,7 @@ func Run() {
 				} else {
 					status = text.Colors{text.FgRed}.Sprintf("Offline (Awaiting recovery)")
 				}
-				t.AppendRow(table.Row{id, agent.String(), agent.Interface, status})
+				t.AppendRow(table.Row{id, agent.String(), agent.TunnelInterface(), status})
 			}
 			AgentListMutex.Unlock()
 			App.Println(t.Render())
@@ -628,11 +658,9 @@ func Run() {
 
 			CurrentAgent := AgentList[selectedAgent]
 
-			if CurrentAgent.Session == nil || !CurrentAgent.Running {
+			if CurrentAgent.GetSession() == nil || CurrentAgent.RequestTunnelStop() == nil {
 				return ErrNotRunning
 			}
-			CurrentAgent.CloseChan <- true
-			CurrentAgent.Running = false
 			return nil
 		},
 	})
@@ -647,7 +675,7 @@ func Run() {
 			}
 			CurrentAgent := AgentList[CurrentAgentID]
 			// Note: Network information is not refreshed when calling this command
-			if CurrentAgent.Session == nil {
+			if CurrentAgent.GetSession() == nil {
 				return ErrInvalidAgent
 			}
 			for n, ifaceInfo := range CurrentAgent.Network {
@@ -786,7 +814,7 @@ func Run() {
 				return ErrInvalidAgent
 			}
 			CurrentAgent := AgentList[CurrentAgentID]
-			if CurrentAgent.Session == nil {
+			if CurrentAgent.GetSession() == nil {
 				return errors.New("please, select an agent using the session command")
 			}
 			var netProto string

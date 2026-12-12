@@ -309,7 +309,7 @@ func init() {
 			}
 			CurrentAgent := AgentList[CurrentAgentID]
 			// Note: Network information is not refreshed when calling this command
-			if CurrentAgent.Session == nil {
+			if CurrentAgent.GetSession() == nil {
 				return ErrInvalidAgent
 			}
 			var possibleRoutes []string
@@ -350,12 +350,12 @@ func init() {
 				if netinfo.InterfaceExist(selectedIface) {
 					logrus.Warnf("Interface %s already exists physically", selectedIface)
 					// Check if it's being used by current agent
-					if CurrentAgent.Running && CurrentAgent.Interface == selectedIface {
+					if CurrentAgent.TunnelRunning() && CurrentAgent.TunnelInterface() == selectedIface {
 						return fmt.Errorf("interface %s is already in use by this agent. Please stop the tunnel first with 'stop' command", selectedIface)
 					}
 					// Check if it's being used by another agent
 					for _, agent := range AgentList {
-						if agent.Running && agent.Interface == selectedIface {
+						if agent.TunnelRunning() && agent.TunnelInterface() == selectedIface {
 							return fmt.Errorf("interface %s is already in use by agent %s. Please use a different interface name", selectedIface, agent.Name)
 						}
 					}
@@ -388,7 +388,7 @@ func init() {
 							logrus.Warnf("Interface %s already exists physically", ifName)
 							// Check if it's being used by any agent
 							for _, agent := range AgentList {
-								if agent.Running && agent.Interface == ifName {
+								if agent.TunnelRunning() && agent.TunnelInterface() == ifName {
 									return fmt.Errorf("interface %s is already in use by agent %s. Please use a different interface name", ifName, agent.Name)
 								}
 							}
@@ -453,7 +453,7 @@ func init() {
 					
 					// Check if the selected existing interface is being used by another agent
 					for _, agent := range AgentList {
-						if agent.Running && agent.Interface == selectedIface && agent != CurrentAgent {
+						if agent.TunnelRunning() && agent.TunnelInterface() == selectedIface && agent != CurrentAgent {
 							return fmt.Errorf("interface %s is already in use by agent %s. Please select a different interface", selectedIface, agent.Name)
 						}
 					}
@@ -465,7 +465,7 @@ func init() {
 				// Double-check no agent is using it
 				interfaceInUse := false
 				for _, agent := range AgentList {
-					if agent.Running && agent.Interface == selectedIface {
+					if agent.TunnelRunning() && agent.TunnelInterface() == selectedIface {
 						interfaceInUse = true
 						break
 					}
@@ -483,7 +483,7 @@ func init() {
 			}
 
 			// Check if interface already exists and has an active tunnel
-			if CurrentAgent.Running && CurrentAgent.Interface == selectedIface {
+			if CurrentAgent.TunnelRunning() && CurrentAgent.TunnelInterface() == selectedIface {
 				return fmt.Errorf("interface %s is already in use by this agent. Please stop the tunnel first with 'stop' command", selectedIface)
 			}
 
