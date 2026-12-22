@@ -31,6 +31,7 @@ type tunnelStartDeps struct {
 	interfaceExists   func(string) bool
 	create            func(string) error
 	activate          func(string) error
+	activateAutomatic func(string) error
 	destroy           func(string) error
 	routes            tunnelRouteOperations
 	newTunnel         func(netstack.StackSettings) (tunnelRunner, error)
@@ -42,10 +43,11 @@ type tunnelStartDeps struct {
 
 func hostTunnelStartDeps() tunnelStartDeps {
 	return tunnelStartDeps{
-		configState:     config.GetInterfaceConfigState,
-		interfaceExists: netinfo.InterfaceExist,
-		create:          netinfo.CreateTUN,
-		activate:        netinfo.ActivateTUN,
+		configState:       config.GetInterfaceConfigState,
+		interfaceExists:   netinfo.InterfaceExist,
+		create:            netinfo.CreateTUN,
+		activate:          netinfo.ActivateTUN,
+		activateAutomatic: netinfo.ActivateAutomaticTUN,
 		destroy: func(name string) error {
 			tun, err := netinfo.GetTunByName(name)
 			if err != nil {

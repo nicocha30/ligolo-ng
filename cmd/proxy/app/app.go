@@ -340,8 +340,12 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 	}
 	var ownedRoutes []string
 	if deps.goos == "darwin" {
-		if deps.activate != nil {
-			if err := deps.activate(ifName); err != nil {
+		activate := deps.activate
+		if automaticDarwin {
+			activate = deps.activateAutomatic
+		}
+		if activate != nil {
+			if err := activate(ifName); err != nil {
 				if closer, ok := ligoloStack.(interface{ Close() }); ok {
 					closer.Close()
 				}

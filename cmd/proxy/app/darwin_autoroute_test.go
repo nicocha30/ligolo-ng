@@ -40,6 +40,7 @@ func TestDarwinAutomaticTunnelUsesKernelNameAndCleansOwnedRoutes(t *testing.T) {
 	routeTable := &fakeTunnelRouteTable{owners: map[string][]string{}}
 	interfaces := map[string]bool{}
 	activated := ""
+	pointToPointConfigured := false
 	destroyed := ""
 	createdWith := ""
 	tunnel := &autoRouteTunnel{name: "utun37", closed: make(chan struct{})}
@@ -47,8 +48,9 @@ func TestDarwinAutomaticTunnelUsesKernelNameAndCleansOwnedRoutes(t *testing.T) {
 		goos: "darwin", autoInterfaceName: "utun", canCreate: false,
 		configState:     func() (map[string]config.InterfaceInfo, error) { return map[string]config.InterfaceInfo{}, nil },
 		interfaceExists: func(name string) bool { return interfaces[name] },
-		activate: func(name string) error {
+		activateAutomatic: func(name string) error {
 			activated = name
+			pointToPointConfigured = true
 			return nil
 		},
 		destroy: func(name string) error {
@@ -56,7 +58,19 @@ func TestDarwinAutomaticTunnelUsesKernelNameAndCleansOwnedRoutes(t *testing.T) {
 			delete(interfaces, name)
 			return nil
 		},
-		routes: routeTable.ops(),
+		routes: func() tunnelRouteOperations {
+			ops := routeTable.ops()
+			return tunnelRouteOperations{
+				owners: ops.owners,
+				add: func(name, route string) error {
+					if !pointToPointConfigured {
+						return errors.New("network is unreachable")
+					}
+					return ops.add(name, route)
+				},
+				del: ops.del,
+			}
+		}(),
 		newTunnel: func(settings netstack.StackSettings) (tunnelRunner, error) {
 			createdWith = settings.TunName
 			interfaces[tunnel.name] = true
@@ -109,9 +123,9 @@ func TestDarwinAutomaticTunnelActivationFailureClosesAllocation(t *testing.T) {
 	want := errors.New("operation not permitted")
 	deps := tunnelStartDeps{
 		goos: "darwin", autoInterfaceName: "utun", configState: func() (map[string]config.InterfaceInfo, error) { return nil, nil },
-		interfaceExists: func(name string) bool { return interfaces[name] },
-		activate:        func(string) error { return want },
-		destroy:         func(name string) error { destroyed = name; delete(interfaces, name); return nil },
+		interfaceExists:   func(name string) bool { return interfaces[name] },
+		activateAutomatic: func(string) error { return want },
+		destroy:           func(name string) error { destroyed = name; delete(interfaces, name); return nil },
 		newTunnel: func(settings netstack.StackSettings) (tunnelRunner, error) {
 			interfaces[tunnel.name] = true
 			return tunnel, nil
@@ -140,9 +154,9 @@ func TestDarwinAutomaticTunnelRouteFailureRollsBackRoutesAndDevice(t *testing.T)
 	destroyed := ""
 	deps := tunnelStartDeps{
 		goos: "darwin", autoInterfaceName: "utun",
-		configState:     func() (map[string]config.InterfaceInfo, error) { return nil, nil },
-		interfaceExists: func(name string) bool { return interfaces[name] },
-		activate:        func(string) error { return nil },
+		configState:       func() (map[string]config.InterfaceInfo, error) { return nil, nil },
+		interfaceExists:   func(name string) bool { return interfaces[name] },
+		activateAutomatic: func(string) error { return nil },
 		destroy: func(name string) error {
 			destroyed = name
 			delete(interfaces, name)
@@ -192,7 +206,7 @@ func TestDarwinAutomaticTunnelsTrackMultipleAgentsIndependently(t *testing.T) {
 			autoInterfaceName: "utun",
 			configState:       func() (map[string]config.InterfaceInfo, error) { return map[string]config.InterfaceInfo{}, nil },
 			interfaceExists:   func(name string) bool { interfaceMu.Lock(); defer interfaceMu.Unlock(); return interfaces[name] },
-			activate:          func(string) error { return nil },
+			activateAutomatic: func(string) error { return nil },
 			destroy: func(name string) error {
 				interfaceMu.Lock()
 				defer interfaceMu.Unlock()
@@ -261,7 +275,7 @@ func TestDarwinAutomaticRecoveryAllocatesFreshInterfaceAndRestoresRoutes(t *test
 			autoInterfaceName: "utun",
 			configState:       func() (map[string]config.InterfaceInfo, error) { return map[string]config.InterfaceInfo{}, nil },
 			interfaceExists:   func(iface string) bool { interfaceMu.Lock(); defer interfaceMu.Unlock(); return interfaces[iface] },
-			activate:          func(string) error { return nil },
+			activateAutomatic: func(string) error { return nil },
 			destroy: func(iface string) error {
 				interfaceMu.Lock()
 				defer interfaceMu.Unlock()

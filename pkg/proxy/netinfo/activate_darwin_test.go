@@ -9,10 +9,10 @@ import (
 	"testing"
 )
 
-func TestActivateInterfaceUsesArgumentBasedIfconfigAndVerifiesUp(t *testing.T) {
+func TestActivateInterfaceConfiguresPointToPointBeforeVerifyingUp(t *testing.T) {
 	lookups := 0
 	var command []string
-	err := activateInterface("utun37", func(args ...string) ([]byte, error) {
+	err := activateInterface("utun37", true, func(args ...string) ([]byte, error) {
 		command = append([]string(nil), args...)
 		return nil, nil
 	}, func(name string) (*net.Interface, error) {
@@ -29,7 +29,7 @@ func TestActivateInterfaceUsesArgumentBasedIfconfigAndVerifiesUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(command, []string{"utun37", "up"}) {
+	if !reflect.DeepEqual(command, []string{"utun37", "inet", darwinTunPointToPointAddress, darwinTunPointToPointAddress, "up"}) {
 		t.Fatalf("ifconfig arguments=%v", command)
 	}
 	if lookups != 2 {
@@ -39,7 +39,7 @@ func TestActivateInterfaceUsesArgumentBasedIfconfigAndVerifiesUp(t *testing.T) {
 
 func TestActivateInterfaceReportsPrivilegeFailure(t *testing.T) {
 	want := errors.New("operation not permitted")
-	err := activateInterface("utun37", func(...string) ([]byte, error) {
+	err := activateInterface("utun37", true, func(...string) ([]byte, error) {
 		return []byte("permission denied"), want
 	}, func(name string) (*net.Interface, error) {
 		return &net.Interface{Name: name}, nil
@@ -50,10 +50,26 @@ func TestActivateInterfaceReportsPrivilegeFailure(t *testing.T) {
 }
 
 func TestActivateInterfaceRejectsInterfaceThatRemainsDown(t *testing.T) {
-	err := activateInterface("utun37", func(...string) ([]byte, error) { return nil, nil }, func(name string) (*net.Interface, error) {
+	err := activateInterface("utun37", true, func(...string) ([]byte, error) { return nil, nil }, func(name string) (*net.Interface, error) {
 		return &net.Interface{Name: name}, nil
 	})
 	if err == nil {
 		t.Fatal("expected down-state verification failure")
+	}
+}
+
+func TestManualInterfaceActivationDoesNotReplaceAddressConfiguration(t *testing.T) {
+	var command []string
+	err := activateInterface("utun37", false, func(args ...string) ([]byte, error) {
+		command = append([]string(nil), args...)
+		return nil, nil
+	}, func(name string) (*net.Interface, error) {
+		return &net.Interface{Name: name, Flags: net.FlagUp}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(command, []string{"utun37", "up"}) {
+		t.Fatalf("manual activation changed address configuration: %v", command)
 	}
 }
