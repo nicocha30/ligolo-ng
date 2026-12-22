@@ -318,7 +318,7 @@ func StartLigoloApi() {
 						ListenerID:   listener.ID,
 						Agent:        agent.Name,
 						AgentID:      agentId,
-						RemoteAddr:   agent.Session.RemoteAddr().String(),
+						RemoteAddr:   agent.GetSession().RemoteAddr().String(),
 						SessionID:    agent.SessionID,
 						Network:      listener.Network(),
 						ListenerAddr: listener.ListenerAddr(),
@@ -405,12 +405,10 @@ func StartLigoloApi() {
 			}
 			CurrentAgent := AgentList[tunnelId]
 
-			if CurrentAgent.Session == nil || !CurrentAgent.Running {
+			if CurrentAgent.GetSession() == nil || CurrentAgent.RequestTunnelStop() == nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "tunnel not started"})
 				return
 			}
-			CurrentAgent.CloseChan <- true
-			CurrentAgent.Running = false
 			c.JSON(http.StatusOK, gin.H{"message": "tunnel stopping"})
 		})
 

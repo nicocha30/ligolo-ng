@@ -248,14 +248,31 @@ func (n *NetStack) Interface() *tun.TunInterface {
 	return n.iface
 }
 
+// Errors is nil for link endpoints without asynchronous error reporting.
+func (n *NetStack) Errors() <-chan error {
+	if n.iface == nil {
+		return nil
+	}
+	if source, ok := any(n.iface.LinkEP).(interface{ Errors() <-chan error }); ok {
+		return source.Errors()
+	}
+	return nil
+}
+
 func (n *NetStack) Close() {
-	if n.stack != nil {
+	// Keep the fd-based Linux endpoint's existing teardown order.
+	waitsForDevice := n.Errors() != nil
+	if n.stack != nil && !waitsForDevice {
 		n.stack.Destroy()
 	}
+	// Unblock the link reader before Destroy waits for link workers.
 	if n.iface != nil {
 		err := n.iface.Close()
 		if err != nil {
 			logrus.Warn("NetStack.Close() => iface close err: ", err)
 		}
+	}
+	if n.stack != nil && waitsForDevice {
+		n.stack.Destroy()
 	}
 }
