@@ -41,7 +41,7 @@ func NewLigoloTunnel(stackSettings netstack.StackSettings) (*LigoloTunnel, error
 	return &LigoloTunnel{nstack: nstack}, nil
 }
 
-func (t *LigoloTunnel) HandleSession(session *yamux.Session, ctx context.Context) {
+func (t *LigoloTunnel) HandleSession(session *yamux.Session, ctx context.Context) error {
 
 	// Create a new, empty, connpool to store connections/packets
 	connPool := netstack.NewConnPool(MaxConnectionHandler)
@@ -49,18 +49,24 @@ func (t *LigoloTunnel) HandleSession(session *yamux.Session, ctx context.Context
 
 	// Cleanup pool if channel is closed
 	defer connPool.Close()
+	defer t.Close()
+	return handleSession(ctx, &connPool, t.nstack.Errors(), func(packet netstack.TunConn) {
+		go netstack.HandlePacket(t.nstack.GetStack(), packet, session)
+	})
+}
 
+func handleSession(ctx context.Context, connPool *netstack.ConnPool, readErrors <-chan error, dispatch func(netstack.TunConn)) error {
 	for {
 		select {
+		case err := <-readErrors:
+			return err
 		case <-ctx.Done():
-			t.Close()
-			return
+			return nil
 		case <-connPool.CloseChan: // pool closed, we can't process packets!
 			logrus.Infof("Connection pool closed")
-			t.Close()
-			return
+			return nil
 		case tunnelPacket := <-connPool.Pool: // Process connections/packets
-			go netstack.HandlePacket(t.nstack.GetStack(), tunnelPacket, session)
+			dispatch(tunnelPacket)
 		}
 	}
 }

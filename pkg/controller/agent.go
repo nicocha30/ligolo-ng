@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/yamux"
 	"github.com/nicocha30/ligolo-ng/pkg/protocol"
@@ -30,6 +31,11 @@ import (
 const maxAgentInfoStringLength = 256
 
 type LigoloAgent struct {
+	tunnelTransition sync.Mutex
+	stateMu          sync.RWMutex
+	tunnel           *TunnelGeneration
+	tunnelProfile    *TunnelProfile
+
 	Name      string
 	Network   []protocol.NetInterface
 	Session   *yamux.Session
@@ -70,7 +76,7 @@ func sanitizeNetInterfaces(interfaces []protocol.NetInterface) []protocol.NetInt
 }
 
 func (la *LigoloAgent) Alive() bool {
-	if la.Session != nil && !la.Session.IsClosed() {
+	if session := la.GetSession(); session != nil && !session.IsClosed() {
 		return true
 	}
 	return false
@@ -78,7 +84,7 @@ func (la *LigoloAgent) Alive() bool {
 
 func (la *LigoloAgent) Kill() error {
 	// Open a new Yamux Session
-	conn, err := la.Session.Open()
+	conn, err := la.GetSession().Open()
 	if err != nil {
 		return err
 	}
@@ -100,7 +106,7 @@ func (la *LigoloAgent) AddListener(addr string, network string, to string) (*pro
 	if _, _, err := net.SplitHostPort(to); err != nil {
 		return nil, fmt.Errorf("invalid redirect addr: %v", err)
 	}
-	proxyListener, err := proxy.NewListener(la.Session, addr, network, to)
+	proxyListener, err := proxy.NewListener(la.GetSession(), addr, network, to)
 	if err != nil {
 		return nil, err
 	}
@@ -127,14 +133,16 @@ func (la *LigoloAgent) DeleteListener(id int) {
 
 func (la *LigoloAgent) String() string {
 	raddr := "[Offline]"
-	if la.Session != nil {
-		raddr = la.Session.RemoteAddr().String()
+	if session := la.GetSession(); session != nil {
+		raddr = session.RemoteAddr().String()
 	}
 
 	return fmt.Sprintf("%s - %s - %s", la.Name, raddr, la.SessionID)
 }
 
 func (la *LigoloAgent) MarshalJSON() ([]byte, error) {
+	la.stateMu.RLock()
+	defer la.stateMu.RUnlock()
 	type Session struct {
 		Name       string
 		Network    []protocol.NetInterface

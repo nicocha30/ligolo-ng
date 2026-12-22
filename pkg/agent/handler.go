@@ -100,6 +100,16 @@ func NewUDPListener(network string, addr string) (UDPListener, error) {
 }
 
 func HandleConn(conn net.Conn) {
+	// HandleConn owns the accepted Yamux stream until a long-running relay
+	// takes over. In particular, requests that fail before a relay starts must
+	// release their stream so repeated failures cannot exhaust the session.
+	streamOwned := true
+	defer func() {
+		if streamOwned {
+			_ = conn.Close()
+		}
+	}()
+
 	decoder := protocol.NewDecoder(conn)
 	if err := decoder.Decode(); err != nil {
 		logrus.Error(err)
@@ -290,7 +300,10 @@ func HandleConn(conn net.Conn) {
 			if err := encoder.Encode(listenerResponse); err != nil {
 				logrus.Error(err)
 			}
+			// The UDP listener relay outlives this handler and owns the stream.
+			streamOwned = false
 			go func() {
+				defer conn.Close()
 				err := relay.StartUDPListenerRelay(conn, udplistener.UDPConn)
 				if err != nil {
 					logrus.Error(err)

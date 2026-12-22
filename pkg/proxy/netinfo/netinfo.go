@@ -19,6 +19,7 @@ package netinfo
 import (
 	"errors"
 	"net"
+	"sort"
 )
 
 type Route struct {
@@ -52,4 +53,30 @@ func GetTunByRoute(route string) (Tun, error) {
 func InterfaceExist(name string) bool {
 	_, err := net.InterfaceByName(name)
 	return err == nil
+}
+
+// RouteOwners returns the interfaces that currently own an exact destination
+// route. It is used by Darwin's additive autoroute path to avoid replacing an
+// existing VPN or system route.
+func RouteOwners(destination string) ([]string, error) {
+	_, wanted, err := net.ParseCIDR(destination)
+	if err != nil {
+		return nil, err
+	}
+	tuns, err := GetTunTaps()
+	if err != nil {
+		return nil, err
+	}
+	owners := make([]string, 0, 1)
+	for _, tun := range tuns {
+		for _, route := range tun.Routes() {
+			_, network, err := net.ParseCIDR(route.Dst)
+			if err == nil && network.String() == wanted.String() {
+				owners = append(owners, tun.Name())
+				break
+			}
+		}
+	}
+	sort.Strings(owners)
+	return owners, nil
 }
