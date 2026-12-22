@@ -34,6 +34,7 @@ type LigoloAgent struct {
 	tunnelTransition sync.Mutex
 	stateMu          sync.RWMutex
 	tunnel           *TunnelGeneration
+	tunnelProfile    *TunnelProfile
 
 	Name      string
 	Network   []protocol.NetInterface

@@ -27,13 +27,17 @@ func (t hostTunnel) Name() (string, error) {
 // watchdog runs inside the application's watchdog goroutine and allows tests to
 // observe its lifetime independently of the session worker's lifetime.
 type tunnelStartDeps struct {
-	configState     func() (map[string]config.InterfaceInfo, error)
-	interfaceExists func(string) bool
-	create          func(string) error
-	newTunnel       func(netstack.StackSettings) (tunnelRunner, error)
-	watchdog        func(func())
-	goos            string
-	canCreate       bool
+	configState       func() (map[string]config.InterfaceInfo, error)
+	interfaceExists   func(string) bool
+	create            func(string) error
+	activate          func(string) error
+	destroy           func(string) error
+	routes            tunnelRouteOperations
+	newTunnel         func(netstack.StackSettings) (tunnelRunner, error)
+	watchdog          func(func())
+	goos              string
+	canCreate         bool
+	autoInterfaceName string
 }
 
 func hostTunnelStartDeps() tunnelStartDeps {
@@ -41,6 +45,31 @@ func hostTunnelStartDeps() tunnelStartDeps {
 		configState:     config.GetInterfaceConfigState,
 		interfaceExists: netinfo.InterfaceExist,
 		create:          netinfo.CreateTUN,
+		activate:        netinfo.ActivateTUN,
+		destroy: func(name string) error {
+			tun, err := netinfo.GetTunByName(name)
+			if err != nil {
+				return err
+			}
+			return tun.Destroy()
+		},
+		routes: tunnelRouteOperations{
+			owners: netinfo.RouteOwners,
+			add: func(name, route string) error {
+				tun, err := netinfo.GetTunByName(name)
+				if err != nil {
+					return err
+				}
+				return tun.AddRoute(route)
+			},
+			del: func(name, route string) error {
+				tun, err := netinfo.GetTunByName(name)
+				if err != nil {
+					return err
+				}
+				return tun.DelRoute(route)
+			},
+		},
 		newTunnel: func(settings netstack.StackSettings) (tunnelRunner, error) {
 			t, err := proxy.NewLigoloTunnel(settings)
 			if err != nil {
@@ -48,8 +77,9 @@ func hostTunnelStartDeps() tunnelStartDeps {
 			}
 			return hostTunnel{t}, nil
 		},
-		watchdog:  func(run func()) { run() },
-		goos:      runtime.GOOS,
-		canCreate: netinfo.CanCreateTUNs(),
+		watchdog:          func(run func()) { run() },
+		goos:              runtime.GOOS,
+		canCreate:         netinfo.CanCreateTUNs(),
+		autoInterfaceName: netinfo.AutomaticTunName(),
 	}
 }

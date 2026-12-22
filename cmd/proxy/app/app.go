@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,6 +128,16 @@ func RegisterAgent(agent *controller.LigoloAgent) error {
 			if err := replaceTunnelSession(registeredAgents, agent.GetSession(), func(savedInterface string) error {
 				if savedInterface == "" {
 					return nil
+				}
+				if runtime.GOOS == "darwin" {
+					requested := savedInterface
+					if profile, ok := registeredAgents.GetTunnelProfile(); ok && profile.AutomaticInterface {
+						requested = profile.RequestedInterface
+						logrus.Infof("Allocating a fresh Darwin interface for agent %s after reconnect (previous %s)", registeredAgents.Name, savedInterface)
+					} else {
+						logrus.Infof("Restoring manually selected Darwin interface %s for agent %s", savedInterface, registeredAgents.Name)
+					}
+					return startTunnelLocked(registeredAgents, requested, hostTunnelStartDeps())
 				}
 				logrus.Infof("Restoring tunnel for agent %s on interface %s", registeredAgents.Name, savedInterface)
 
@@ -278,6 +289,17 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 	if err != nil {
 		return err
 	}
+	profile, hasProfile := agent.GetTunnelProfile()
+	automaticDarwin := deps.goos == "darwin" && deps.autoInterfaceName != "" && tunName == deps.autoInterfaceName
+	routeRequests := make([]string, 0)
+	if ifaceConfig, ok := configState[tunName]; ok {
+		for _, route := range ifaceConfig.Routes {
+			routeRequests = append(routeRequests, route.Destination)
+		}
+	}
+	if automaticDarwin && hasProfile && profile.AutomaticInterface && profile.RequestedInterface == tunName {
+		routeRequests = append(routeRequests, profile.Routes...)
+	}
 
 	interfaceExists := deps.interfaceExists(tunName)
 
@@ -305,8 +327,53 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 		return err
 	}
 
-	// Add routes
-	if ifaceConfig, ok := configState[tunName]; ok {
+	ifName, err := ligoloStack.Name()
+	if err != nil {
+		if automaticDarwin {
+			if closer, ok := ligoloStack.(interface{ Close() }); ok {
+				closer.Close()
+			}
+			return fmt.Errorf("discover OS-assigned Darwin interface name: %w", err)
+		}
+		logrus.Warn("unable to get interface name, err:", err)
+		ifName = tunName
+	}
+	var ownedRoutes []string
+	if deps.goos == "darwin" {
+		if deps.activate != nil {
+			if err := deps.activate(ifName); err != nil {
+				if closer, ok := ligoloStack.(interface{ Close() }); ok {
+					closer.Close()
+				}
+				if automaticDarwin && deps.interfaceExists(ifName) && deps.destroy != nil {
+					_ = deps.destroy(ifName)
+				}
+				return fmt.Errorf("activate interface %s: %w", ifName, err)
+			}
+		}
+		logrus.Infof("Activated Darwin interface %s for agent %s", ifName, agent.Name)
+		var normalized []string
+		normalized, ownedRoutes, err = installTunnelRoutes(ifName, routeRequests, deps.routes)
+		if err != nil {
+			if closer, ok := ligoloStack.(interface{ Close() }); ok {
+				closer.Close()
+			}
+			if automaticDarwin && deps.interfaceExists(ifName) && deps.destroy != nil {
+				_ = deps.destroy(ifName)
+			}
+			return err
+		}
+		routeRequests = normalized
+		for _, route := range ownedRoutes {
+			logrus.Infof("Configured route %s on %s for agent %s", route, ifName, agent.Name)
+		}
+		agent.SetTunnelProfile(&controller.TunnelProfile{
+			RequestedInterface: tunName,
+			AutomaticInterface: automaticDarwin,
+			Routes:             routeRequests,
+		})
+	} else if ifaceConfig, ok := configState[tunName]; ok {
+		// Preserve Linux and Windows route timing and error behavior.
 		for _, ifcfg := range ifaceConfig.Routes {
 			logrus.Debugf("Adding route %s on interface %s", ifcfg.Destination, tunName)
 			tun, err := netinfo.GetTunByName(tunName)
@@ -323,12 +390,7 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 			}
 		}
 	}
-
-	ifName, err := ligoloStack.Name()
-	if err != nil {
-		logrus.Warn("unable to get interface name, err:", err)
-		ifName = tunName
-	}
+	agent.ConfigureTunnel(generation, tunName, ifName, routeRequests, ownedRoutes, automaticDarwin)
 	agent.ActivateTunnel(generation, ifName)
 	workerDone, watchdogDone := make(chan struct{}), make(chan struct{})
 	launched = true
@@ -344,8 +406,25 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 	go func() {
 		<-workerDone
 		<-watchdogDone
+		if deps.goos == "darwin" && generation.OwnsInterface && deps.interfaceExists(ifName) && deps.destroy != nil {
+			if err := deps.destroy(ifName); err != nil {
+				logrus.Warnf("Could not remove owned interface %s for generation %d: %v", ifName, generation.ID, err)
+			}
+		}
 		agent.CompleteTunnel(generation)
 	}()
+
+	cleanupDarwinRoutes := func() {
+		if deps.goos != "darwin" {
+			return
+		}
+		if deps.interfaceExists != nil && !deps.interfaceExists(ifName) {
+			return
+		}
+		if err := removeOwnedTunnelRoutes(ifName, ownedRoutes, deps.routes); err != nil {
+			logrus.Warnf("Could not clean routes for agent %s generation %d on %s: %v", agent.Name, generation.ID, ifName, err)
+		}
+	}
 
 	// Watchdog
 	go func() {
@@ -361,6 +440,7 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 				stop := false
 				select {
 				case <-generation.Context.Done():
+					cleanupDarwinRoutes()
 					agent.MarkTunnelStopping(generation)
 					return
 				case <-generation.StopRequested():
@@ -373,6 +453,13 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 					logrus.Infof("Closing tunnel to %s (%s)...", agent.Name, agent.SessionID)
 					generation.Cancel()
 					agent.MarkTunnelStopping(generation)
+					if deps.goos == "darwin" {
+						cleanupDarwinRoutes()
+						if !agent.ShouldPreserveTunnelProfile(generation) {
+							agent.ClearTunnelInterface(generation)
+						}
+						return
+					}
 
 					// Clean up routes on user stop
 					if deps.interfaceExists(ifName) {
@@ -397,6 +484,14 @@ func startTunnelLocked(agent *controller.LigoloAgent, tunName string, deps tunne
 					// FIXED: Properly clean up the old tunnel when agent drops
 					agent.MarkTunnelStopping(generation)
 					generation.Cancel()
+					if deps.goos == "darwin" {
+						cleanupDarwinRoutes()
+						if selectedAgent.Load() == agent {
+							App.SetDefaultPrompt()
+						}
+						logrus.Infof("Tunnel generation %d cleaned up, awaiting agent %s recovery", generation.ID, agent.Name)
+						return
+					}
 
 					// CRITICAL FIX: Remove routes from the stale interface
 					// These routes point to the old (now closed) TUN fd
@@ -618,17 +713,24 @@ func Run() {
 			t := table.NewWriter()
 			t.SetStyle(table.StyleLight)
 			t.SetTitle("Active sessions and tunnels")
-			t.AppendHeader(table.Row{"#", "Agent", "Interface", "Status"})
+			t.AppendHeader(table.Row{"#", "Agent", "Generation", "Interface", "Routes", "Owned routes", "Status"})
 
 			AgentListMutex.Lock()
 			for id, agent := range AgentList {
 				var status string
-				if agent.Alive() {
-					status = text.Colors{text.FgGreen}.Sprintf("Online")
+				if agent.Alive() && agent.TunnelRunning() {
+					status = text.Colors{text.FgGreen}.Sprintf("Tunnel active")
+				} else if agent.Alive() {
+					status = text.Colors{text.FgGreen}.Sprintf("Agent online")
 				} else {
 					status = text.Colors{text.FgRed}.Sprintf("Offline (Awaiting recovery)")
 				}
-				t.AppendRow(table.Row{id, agent.String(), agent.TunnelInterface(), status})
+				details := agent.TunnelDetails()
+				generation := "-"
+				if details.GenerationID != 0 {
+					generation = strconv.FormatUint(details.GenerationID, 10)
+				}
+				t.AppendRow(table.Row{id, agent.Name, generation, details.Interface, strings.Join(details.Routes, ", "), strings.Join(details.OwnedRoutes, ", "), status})
 			}
 			AgentListMutex.Unlock()
 			App.Println(t.Render())

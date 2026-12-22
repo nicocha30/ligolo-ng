@@ -30,6 +30,7 @@ import (
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 	"github.com/nicocha30/ligolo-ng/cmd/proxy/config"
+	"github.com/nicocha30/ligolo-ng/pkg/controller"
 	"github.com/nicocha30/ligolo-ng/pkg/proxy/netinfo"
 	"github.com/nicocha30/ligolo-ng/pkg/utils/codenames"
 	"github.com/sirupsen/logrus"
@@ -119,34 +120,34 @@ func init() {
 		Run: func(c *grumble.Context) error {
 			ifName := c.Flags.String("name")
 			ifID := c.Flags.Int("id")
-			
+
 			// If neither name nor ID provided, show error
 			if ifName == "" && ifID == -1 {
 				return errors.New("please specify either --name [interface] or --id [number]")
 			}
-			
+
 			// If ID is provided, look up the interface name
 			if ifID != -1 {
 				interfaces, err := config.GetInterfaceConfigState()
 				if err != nil {
 					return err
 				}
-				
+
 				// Sort interface names to match interface_list ordering
 				var interfaceNames []string
 				for name := range interfaces {
 					interfaceNames = append(interfaceNames, name)
 				}
 				sort.Strings(interfaceNames)
-				
+
 				if ifID < 0 || ifID >= len(interfaceNames) {
 					return fmt.Errorf("invalid interface ID: %d. Use 'interface_list' to see valid IDs", ifID)
 				}
-				
+
 				ifName = interfaceNames[ifID]
 				logrus.Infof("Deleting interface #%d: %s", ifID, ifName)
 			}
-			
+
 			if config.GetInterfaceConfig(ifName) != nil {
 				if ask("Remove all interface routes and settings from config?") {
 					if err := config.DeleteInterfaceConfig(ifName); err != nil {
@@ -340,12 +341,19 @@ func init() {
 
 			var selectedIface string
 			customName := c.Flags.String("interface")
-			
-			// If --interface flag is provided, use it directly without prompting
-			if customName != "" {
+			autoTunName := netinfo.AutomaticTunName()
+			automaticDarwin := autoTunName != "" && (customName == "" || customName == autoTunName)
+
+			// Plain autoroute on Darwin lets the kernel allocate the utun unit.
+			// Passing an explicit utunN or another name retains manual selection.
+			if automaticDarwin {
+				selectedIface = autoTunName
+				logrus.Infof("macOS will allocate an available utun interface for agent %s", CurrentAgent.Name)
+			} else if customName != "" {
+				// If --interface flag is provided, use it directly without prompting.
 				logrus.Infof("Using custom interface name: %s", customName)
 				selectedIface = customName
-				
+
 				// Check if interface physically exists
 				if netinfo.InterfaceExist(selectedIface) {
 					logrus.Warnf("Interface %s already exists physically", selectedIface)
@@ -376,13 +384,13 @@ func init() {
 					if err := survey.AskOne(ifaceNamePrompt, &customIfaceName); err != nil {
 						return err
 					}
-					
+
 					var ifName string
 					if customIfaceName != "" {
 						// User provided a custom name
 						ifName = customIfaceName
 						logrus.Infof("Using custom interface name: %s", ifName)
-						
+
 						// Check if it already exists
 						if netinfo.InterfaceExist(ifName) {
 							logrus.Warnf("Interface %s already exists physically", ifName)
@@ -402,7 +410,7 @@ func init() {
 						}
 
 						ifName = codenames.Generate(rng)
-						
+
 						// Make sure the randomly generated name doesn't already exist
 						for netinfo.InterfaceExist(ifName) {
 							logrus.Warnf("Interface %s already exists, generating a new name...", ifName)
@@ -450,7 +458,7 @@ func init() {
 					}
 
 					selectedIface = ifaceMap[selectedIfaceDisplay]
-					
+
 					// Check if the selected existing interface is being used by another agent
 					for _, agent := range AgentList {
 						if agent.TunnelRunning() && agent.TunnelInterface() == selectedIface && agent != CurrentAgent {
@@ -470,8 +478,11 @@ func init() {
 						break
 					}
 				}
-				
+
 				if !interfaceInUse {
+					if autoTunName != "" {
+						return fmt.Errorf("interface %s exists but is not owned by Ligolo-ng; refusing to remove it", selectedIface)
+					}
 					logrus.Warnf("Interface %s exists but is not in use. Removing it to avoid conflicts...", selectedIface)
 					stun, err := netinfo.GetTunByName(selectedIface)
 					if err == nil {
@@ -486,6 +497,28 @@ func init() {
 			if CurrentAgent.TunnelRunning() && CurrentAgent.TunnelInterface() == selectedIface {
 				return fmt.Errorf("interface %s is already in use by this agent. Please stop the tunnel first with 'stop' command", selectedIface)
 			}
+
+			if automaticDarwin {
+				CurrentAgent.SetTunnelProfile(&controller.TunnelProfile{
+					RequestedInterface: autoTunName,
+					AutomaticInterface: true,
+					Routes:             append([]string(nil), selectedRoutes...),
+				})
+				logrus.Infof("Selected %d route(s) for automatic interface allocation for agent %s", len(selectedRoutes), CurrentAgent.Name)
+				startTunnel := false
+				if err := survey.AskOne(&survey.Confirm{Message: "Start the tunnel?"}, &startTunnel); err != nil {
+					return err
+				}
+				if startTunnel {
+					if err := StartTunnel(CurrentAgent, autoTunName); err != nil {
+						return fmt.Errorf("unable to start tunnel: %w", err)
+					}
+				} else {
+					logrus.Infof("You can start the tunnel with: start --tun %s", autoTunName)
+				}
+				return nil
+			}
+			CurrentAgent.SetTunnelProfile(nil)
 
 			// Only add to config, don't create the physical interface
 			// The interface will be created when StartTunnel is called

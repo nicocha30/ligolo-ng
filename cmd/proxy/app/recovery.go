@@ -13,7 +13,7 @@ func replaceTunnelSession(agent *controller.LigoloAgent, session *yamux.Session,
 		if previous := agent.GetSession(); previous != nil && previous != session {
 			previous.Close()
 		}
-		if previous := agent.RequestTunnelStop(); previous != nil {
+		if previous := agent.RequestTunnelRecovery(); previous != nil {
 			<-previous.Done()
 		}
 		agent.SetSession(session)
