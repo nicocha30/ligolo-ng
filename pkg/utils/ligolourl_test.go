@@ -18,6 +18,13 @@ package utils
 
 import "testing"
 
+func TestParseLigoloURLRejectsInvalidPort(t *testing.T) {
+	const rawURL = "tunnel.example.com:abc"
+	if u, err := ParseLigoloURL(rawURL); err == nil {
+		t.Fatalf("ParseLigoloURL(%q) returned %q, want invalid port error", rawURL, u.String())
+	}
+}
+
 func TestParseLigoloURL(t *testing.T) {
 	tests := []struct {
 		name        string
